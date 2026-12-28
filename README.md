@@ -138,4 +138,12 @@ test/     dictionnaire, décodeur gestuel, suggestions, dispositions, emoji,
 ## Données
 
 - Lexique 3.83 — New & Pallier, lexique.org — licence CC BY-SA 4.0.
-- FrequencyWords (OpenSubtitles 2018, fr) — hermitdave — licence MIT.
+- FrequencyWords (OpenSubtitles 2018, fr) — hermitdave — listes de mots sous licence CC BY-SA 4.0.
+
+Le dictionnaire qui en est tiré reste sous CC BY-SA 4.0.
+
+## Licence
+
+**Logiciel propriétaire, tous droits réservés** : voir [LICENSE](LICENSE). L'utilisation personnelle et
+gratuite des versions publiées est autorisée ; modifier, redistribuer ou vendre l'application ou son code
+demande l'accord écrit de l'auteur. Les composants tiers gardent leurs licences : [NOTICE.md](NOTICE.md).
