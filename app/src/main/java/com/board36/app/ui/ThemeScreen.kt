@@ -1,6 +1,8 @@
 package com.board36.app.ui
 
 import android.graphics.Color
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
@@ -8,8 +10,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -18,6 +23,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color as UiColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,8 +42,9 @@ import kotlin.math.roundToInt
 /**
  * Éditeur de thème du clavier : couleurs du fond, des touches, des caractères et de
  * l'accent, contraste global, et mise en couleur des lettres du mot en cours.
- * Tout se règle au-dessus d'un aperçu qui est le vrai clavier, pas une image.
+ * Tout se règle au-dessus d'un aperçu dessiné par le vrai clavier.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ThemeScreen(activity: ComponentActivity) {
     val prefs = remember { Prefs(activity) }
@@ -50,12 +60,13 @@ fun ThemeScreen(activity: ComponentActivity) {
     var highlightColor by remember { mutableIntStateOf(prefs.highlightColor) }
 
     val custom = mode == "custom"
-    val theme = remember(mode, bg, keyColor, textColor, accent, contrast) {
+    val dark = isSystemInDarkTheme()
+    val theme = remember(mode, dark, bg, keyColor, textColor, accent, contrast) {
         when (mode) {
             "light" -> ThemeBuilder.build(ThemeBuilder.PALETTES[1], contrast)
             "dark" -> ThemeBuilder.build(ThemeBuilder.PALETTES[0], contrast)
             "custom" -> ThemeBuilder.build(bg, keyColor, textColor, accent, contrast)
-            else -> ThemeBuilder.build(ThemeBuilder.PALETTES[0], contrast)
+            else -> ThemeBuilder.build(ThemeBuilder.PALETTES[if (dark) 0 else 1], contrast)
         }
     }
 
@@ -71,14 +82,18 @@ fun ThemeScreen(activity: ComponentActivity) {
         Spacer(Modifier.height(16.dp))
         Text("Thème", fontWeight = FontWeight.Bold, fontSize = 16.sp,
             color = MaterialTheme.colorScheme.primary)
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.selectableGroup()) {
             listOf(
                 "system" to "Système", "light" to "Clair",
                 "dark" to "Sombre", "custom" to "Perso."
             ).forEach { (k, label) ->
                 Row(verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(end = 4.dp)) {
-                    RadioButton(selected = mode == k, onClick = { mode = k; prefs.theme = k })
+                    modifier = Modifier
+                        .selectable(mode == k, role = Role.RadioButton) { mode = k; prefs.theme = k }
+                        .heightIn(min = 48.dp)
+                        .padding(start = 8.dp, end = 12.dp)) {
+                    RadioButton(selected = mode == k, onClick = null)
+                    Spacer(Modifier.width(4.dp))
                     Text(label, fontSize = 13.sp)
                 }
             }
@@ -121,6 +136,7 @@ fun ThemeScreen(activity: ComponentActivity) {
         Spacer(Modifier.height(12.dp))
         Text("Contraste : ${contrastLabel(contrast)}", fontSize = 14.sp)
         Slider(
+            modifier = Modifier.semantics { contentDescription = "Contraste, ${contrastLabel(contrast)}" },
             value = contrast.toFloat(),
             onValueChange = { contrast = it.roundToInt() },
             onValueChangeFinished = { prefs.contrast = contrast },
@@ -132,19 +148,10 @@ fun ThemeScreen(activity: ComponentActivity) {
         Spacer(Modifier.height(16.dp))
         Text("Lettres du mot en cours", fontWeight = FontWeight.Bold, fontSize = 16.sp,
             color = MaterialTheme.colorScheme.primary)
-        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Colorer les lettres employées", fontSize = 15.sp)
-                Text(
-                    "Sur le clavier, les lettres qui composent le mot en train d'être " +
-                        "écrit prennent la couleur choisie.",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Switch(checked = highlight, onCheckedChange = {
-                highlight = it; prefs.highlightTypedLetters = it
-            })
+        SwitchRow("Colorer les lettres employées",
+            "Sur le clavier, les lettres qui composent le mot en train d'être écrit prennent " +
+                "la couleur choisie, ajustée si elle se lit mal sur les touches.", highlight) {
+            highlight = it; prefs.highlightTypedLetters = it
         }
         ColorRow("Couleur des lettres employées", highlightColor, highlight) {
             highlightColor = it; prefs.highlightColor = it
@@ -160,9 +167,14 @@ private fun KeyboardPreview(theme: KeyboardTheme, highlight: Boolean, highlightC
     AndroidView(
         modifier = Modifier
             .fillMaxWidth()
-            .height(230.dp),
+            .height(230.dp)
+            .clearAndSetSemantics { contentDescription = "Aperçu du clavier" },
         factory = { context ->
-            val column = LinearLayout(context)
+            // une image : elle ne prend ni les appuis ni le défilement de la page
+            val column = object : LinearLayout(context) {
+                override fun dispatchTouchEvent(event: MotionEvent) = false
+            }
+            column.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             column.orientation = LinearLayout.VERTICAL
 
             val strip = SuggestionStripView(context)
@@ -193,13 +205,13 @@ private fun KeyboardPreview(theme: KeyboardTheme, highlight: Boolean, highlightC
 
 @Composable
 private fun PaletteChip(palette: ThemeBuilder.Palette, onClick: () -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.clickable(role = Role.Button) { onClick() }.padding(4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
             Modifier
                 .clip(RoundedCornerShape(10.dp))
                 .background(UiColor(palette.background))
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-                .clickable { onClick() }
                 .padding(6.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
@@ -267,7 +279,7 @@ private fun Channel(name: String, value: Int, onChange: (Int) -> Unit) {
             value = value.toFloat(),
             onValueChange = { onChange(it.roundToInt()) },
             valueRange = 0f..255f,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(1f).semantics { contentDescription = "$name, $value sur 255" }
         )
         Text("$value", fontSize = 12.sp, modifier = Modifier.width(34.dp))
     }

@@ -5,8 +5,10 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
+import android.view.accessibility.AccessibilityManager
 
 /**
  * Bande au-dessus du clavier : les propositions au centre, et de part et d'autre les
@@ -16,7 +18,7 @@ import android.view.View
  * message, il doit rester à un doigt. Couper, copier et coller ne sont plus là — Android
  * les propose déjà par un appui long dans le texte, à l'endroit exact où l'on édite.
  */
-class SuggestionStripView(context: Context) : View(context) {
+class SuggestionStripView(context: Context) : View(context), ScreenReaderParts.Host {
 
     interface Listener {
         fun onPickSuggestion(index: Int, word: String)
@@ -50,6 +52,13 @@ class SuggestionStripView(context: Context) : View(context) {
     private val rect = RectF()
     private val density = context.resources.displayMetrics.density
     private var pressedSlot = -1
+    /**
+     * Proposition sous le doigt au moment de l'appui, et sa case : les propositions arrivent
+     * en continu, et celle qui s'affiche au relâchement n'est pas celle qui a été visée.
+     */
+    private var pressedWord: String? = null
+    private var pressedLeft = 0f
+    private var pressedRight = 0f
 
     /** Mot dont on propose le blocage (appui long sur une proposition). */
     private var blockPrompt: String? = null
@@ -66,18 +75,57 @@ class SuggestionStripView(context: Context) : View(context) {
     private var promptTimeout: Runnable? = null
 
     fun setSuggestions(words: List<String>, highlight: Int) {
+        if (words == suggestions && highlight == highlighted) return
         suggestions = words
         highlighted = highlight
         invalidate()
+        screenReader.changed()
     }
 
     /** Propositions actuellement affichées. */
     fun suggestions(): List<String> = suggestions
 
-    fun clear() {
-        suggestions = emptyList()
-        highlighted = -1
-        invalidate()
+    fun clear() = setSuggestions(emptyList(), -1)
+
+    // ---------------------------------------------------------------- lecteur d'écran
+
+    private val screenReader = ScreenReaderParts(this, this)
+
+    init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+
+    override fun getAccessibilityNodeProvider() = screenReader
+
+    override fun dispatchHoverEvent(event: MotionEvent) = screenReader.onHover(event) || super.dispatchHoverEvent(event)
+
+    override fun parts(): List<ScreenReaderPart> {
+        val h = height.toFloat()
+        blockPrompt?.let { word ->
+            layoutPromptButtons()
+            return listOf(
+                ScreenReaderPart(PART_BLOCK, "Ne plus proposer $word", yesRect.left, 0f, yesRect.right, h),
+                ScreenReaderPart(PART_KEEP, "Garder $word", noRect.left, 0f, noRect.right, h))
+        }
+        val side = sideWidth()
+        val w = (width - 2f * side) / maxOf(1, suggestions.size)
+        return listOf(ScreenReaderPart(PART_EMOJI, "Emoji", 0f, 0f, side, h)) +
+            suggestions.mapIndexed { i, word ->
+                ScreenReaderPart(i, if (i == highlighted) "$word, sera écrit à l'espace" else "$word, proposition",
+                    side + i * w, 0f, side + (i + 1) * w, h, selected = i == highlighted, actions = listOf("Ne plus proposer"))
+            } + ScreenReaderPart(PART_SETTINGS, "Réglages de 36Board", width - side, 0f, width.toFloat(), h)
+    }
+
+    override fun onPart(id: Int, action: Int?) {
+        val word = blockPrompt
+        when {
+            id == PART_EMOJI -> listener?.onToolbarAction(Tool.EMOJI)
+            id == PART_SETTINGS -> listener?.onToolbarAction(Tool.SETTINGS)
+            id == PART_BLOCK || id == PART_KEEP -> {
+                hideBlockPrompt()
+                if (id == PART_BLOCK && word != null) listener?.onBlockWord(word)
+            }
+            action != null -> suggestions.getOrNull(id)?.let(::showBlockPrompt)
+            else -> suggestions.getOrNull(id)?.let { listener?.onPickSuggestion(id, it) }
+        }
     }
 
     /** Affiche « Ne plus proposer ce mot ? » à la place des propositions. */
@@ -86,6 +134,7 @@ class SuggestionStripView(context: Context) : View(context) {
         layoutPromptButtons()
         armPromptTimeout()
         invalidate()
+        screenReader.changed()
     }
 
     /** La question ne reste pas indéfiniment en travers de la bande. */
@@ -93,7 +142,12 @@ class SuggestionStripView(context: Context) : View(context) {
         cancelPromptTimeout()
         val r = Runnable { hideBlockPrompt() }
         promptTimeout = r
-        handler.postDelayed(r, PROMPT_TIMEOUT_MS)
+        // huit secondes, ou le temps demandé dans les réglages d'accessibilité d'Android
+        val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        val delay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && manager != null) {
+            manager.getRecommendedTimeoutMillis(PROMPT_TIMEOUT_MS.toInt(), AccessibilityManager.FLAG_CONTENT_CONTROLS).toLong()
+        } else PROMPT_TIMEOUT_MS
+        handler.postDelayed(r, delay)
     }
 
     private fun cancelPromptTimeout() {
@@ -122,13 +176,19 @@ class SuggestionStripView(context: Context) : View(context) {
     fun hideBlockPrompt() {
         promptPending = false
         cancelPromptTimeout()
-        if (blockPrompt != null) { blockPrompt = null; invalidate() }
+        if (blockPrompt != null) { blockPrompt = null; invalidate(); screenReader.changed() }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        cancelBlockLongPress()
+        cancelPromptTimeout()
     }
 
     fun blockPromptWord(): String? = blockPrompt
 
-    /** Largeur d'un bouton latéral : un carré, à chaque extrémité de la bande. */
-    private fun sideWidth(): Float = height * 0.9f
+    /** Largeur d'un bouton latéral, à chaque extrémité de la bande : de quoi le toucher sans viser. */
+    private fun sideWidth(): Float = maxOf(height * 0.9f, 48f * density)
 
     // ---------------------------------------------------------------- dessin
 
@@ -191,7 +251,7 @@ class SuggestionStripView(context: Context) : View(context) {
                 linePaint.color = if (theme.dark) 0x22FFFFFF else 0x22000000
                 canvas.drawLine(left, h * 0.25f, left, h * 0.75f, linePaint)
             }
-            textPaint.color = if (i == highlighted) theme.accent else theme.text
+            textPaint.color = if (i == highlighted) ThemeBuilder.readable(theme.accent, theme.background) else theme.text
             textPaint.isFakeBoldText = i == highlighted
             var label = suggestions[i]
             val maxW = w - 12f * density
@@ -251,6 +311,12 @@ class SuggestionStripView(context: Context) : View(context) {
                 if (blockPrompt != null) return true
                 downX = event.x
                 pressedSlot = slotAt(event.x)
+                pressedWord = suggestions.getOrNull(pressedSlot)
+                if (pressedWord != null) {
+                    val w = (width - 2f * sideWidth()) / suggestions.size
+                    pressedLeft = sideWidth() + pressedSlot * w
+                    pressedRight = pressedLeft + w
+                }
                 startLongPress(pressedSlot)
                 invalidate()
             }
@@ -276,14 +342,16 @@ class SuggestionStripView(context: Context) : View(context) {
                     if (surOui) listener?.onBlockWord(word)
                     return true
                 }
-                val slot = slotAt(event.x)
-                if (slot == pressedSlot && slot != -1) {
-                    when (slot) {
-                        EMOJI_SLOT -> listener?.onToolbarAction(Tool.EMOJI)
-                        SETTINGS_SLOT -> listener?.onToolbarAction(Tool.SETTINGS)
-                        else -> listener?.onPickSuggestion(slot, suggestions[slot])
+                val word = pressedWord
+                if (word != null) {
+                    if (event.x >= pressedLeft && event.x < pressedRight && pressedSlot >= 0) {
+                        listener?.onPickSuggestion(pressedSlot, word)
                     }
+                } else if (slotAt(event.x) == pressedSlot) when (pressedSlot) {
+                    EMOJI_SLOT -> listener?.onToolbarAction(Tool.EMOJI)
+                    SETTINGS_SLOT -> listener?.onToolbarAction(Tool.SETTINGS)
                 }
+                pressedWord = null
                 pressedSlot = -1
                 invalidate()
             }
@@ -291,6 +359,7 @@ class SuggestionStripView(context: Context) : View(context) {
                 cancelBlockLongPress()
                 // un geste annulé ne referme pas la question déjà ouverte
                 promptPending = false
+                pressedWord = null
                 pressedSlot = -1
                 invalidate()
             }
@@ -309,7 +378,7 @@ class SuggestionStripView(context: Context) : View(context) {
             showBlockPrompt(word)
         }
         longPress = r
-        handler.postDelayed(r, LONG_PRESS_MS)
+        handler.postDelayed(r, ScreenReaderParts.longPressMs(LONG_PRESS_MS))
     }
 
     private fun cancelBlockLongPress() {
@@ -357,6 +426,11 @@ class SuggestionStripView(context: Context) : View(context) {
         /** Cases des deux boutons latéraux, distinctes des indices de propositions. */
         const val EMOJI_SLOT = -2
         const val SETTINGS_SLOT = -3
+        private const val PART_EMOJI = 100
+        private const val PART_SETTINGS = 101
+        private const val PART_BLOCK = 102
+        private const val PART_KEEP = 103
+
         const val LONG_PRESS_MS = 450L
         const val PROMPT_TIMEOUT_MS = 8000L
     }

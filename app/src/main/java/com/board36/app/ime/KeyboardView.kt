@@ -3,7 +3,7 @@ package com.board36.app.ime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
+
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -19,7 +19,7 @@ import kotlin.math.hypot
  * Vue du clavier : dessin des touches, gestion des appuis (dont appui long pour les
  * accents), glissement sur la barre d'espace et capture du tracé de saisie gestuelle.
  */
-class KeyboardView(context: Context) : View(context) {
+class KeyboardView(context: Context) : View(context), ScreenReaderParts.Host {
 
     interface Listener {
         fun onKey(code: Int, output: String?)
@@ -57,7 +57,7 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 0 = minuscules, 1 = majuscule ponctuelle, 2 = verrouillage majuscules. */
     var shiftState = 0
-        set(v) { field = v; invalidate() }
+        set(v) { val changed = field != v; field = v; invalidate(); if (changed) screenReader.changed() }
 
     var spaceLabel: String = "français"
 
@@ -84,9 +84,24 @@ class KeyboardView(context: Context) : View(context) {
     internal fun labelColor(k: Key): Int = when {
         k.style == KeyStyle.ACTION -> theme.actionText
         highlightEnabled && k.isLetter && k.label.length == 1 &&
-            highlightedLetters.contains(k.label[0].lowercaseChar()) -> highlightColor
+            highlightedLetters.contains(k.label[0].lowercaseChar()) -> readableHighlight()
         else -> theme.text
     }
+
+    /** La couleur choisie, foncée ou éclaircie juste assez pour rester lisible sur les touches. */
+    private fun readableHighlight(): Int {
+        val on = theme.key
+        if (highlightFor != highlightColor || highlightOn != on) {
+            highlightFor = highlightColor
+            highlightOn = on
+            highlightShown = ThemeBuilder.readable(highlightColor, on, LARGE_TEXT_CONTRAST)
+        }
+        return highlightShown
+    }
+
+    private var highlightFor = 0
+    private var highlightOn = 0
+    private var highlightShown = 0
 
     private var layoutModel: KeyboardLayout? = null
     private val geometry = KeyGeometry()
@@ -152,6 +167,7 @@ class KeyboardView(context: Context) : View(context) {
         requestLayout()
         applyGeometry()
         invalidate()
+        screenReader.changed()
     }
 
     fun currentLayout(): KeyboardLayout? = layoutModel
@@ -181,6 +197,50 @@ class KeyboardView(context: Context) : View(context) {
 
     fun geometry(): KeyGeometry = geometry
 
+    // ---------------------------------------------------------------- lecteur d'écran
+
+    private val screenReader = ScreenReaderParts(this, this)
+
+    init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+
+    override fun getAccessibilityNodeProvider() = screenReader
+
+    override fun dispatchHoverEvent(event: MotionEvent) = screenReader.onHover(event) || super.dispatchHoverEvent(event)
+
+    override fun parts(): List<ScreenReaderPart> = layoutModel?.keys.orEmpty().mapIndexed { i, k ->
+        ScreenReaderPart(i, spoken(k), k.x - hGap / 2f, k.y - vGap / 2f, k.x + k.w + hGap / 2f, k.y + k.h + vGap / 2f,
+            typing = k.code >= 0 || k.code == Codes.DELETE,
+            selected = k.code == Codes.SHIFT && shiftState > 0,
+            actions = if (k.code == Codes.SHIFT && shiftState != 2) listOf("Verrouiller les majuscules") else k.popup.map { cased(k, it.toString()) })
+    }
+
+    override fun onPart(id: Int, action: Int?) {
+        val k = layoutModel?.keys?.getOrNull(id) ?: return
+        listener?.onKeyPressFeedback(k.code)
+        if (action == null) emit(k)
+        else if (k.code == Codes.SHIFT) { shiftState = 2; invalidate(); listener?.onKey(Codes.SHIFT, null) }
+        else k.popup.getOrNull(action)?.let { listener?.onKey(Codes.NONE, cased(k, it.toString())) }
+    }
+
+    private fun cased(k: Key, s: String) = if (k.isLetter && shiftState > 0) s.uppercase() else s
+
+    private fun spoken(k: Key): String = when (k.code) {
+        Codes.SHIFT -> arrayOf("Majuscule", "Majuscule, activée", "Majuscules verrouillées")[shiftState.coerceIn(0, 2)]
+        Codes.DELETE -> "Effacer"
+        Codes.SPACE -> "Espace"
+        Codes.SYMBOLS -> "Chiffres et symboles"
+        Codes.SYMBOLS2 -> "Autres symboles"
+        Codes.LETTERS -> "Lettres"
+        Codes.ENTER -> when (k.label) {
+            "" -> "Entrée"
+            "Envoi" -> "Envoyer"
+            "Suiv." -> "Suivant"
+            "Préc." -> "Précédent"
+            else -> k.label
+        }
+        else -> cased(k, k.label)
+    }
+
     // ---------------------------------------------------------------- dessin
 
     override fun onDraw(canvas: Canvas) {
@@ -209,8 +269,7 @@ class KeyboardView(context: Context) : View(context) {
 
         val fg = if (k.style == KeyStyle.ACTION) theme.actionText else theme.text
         if (k.code == Codes.SHIFT && shiftState == 2) {
-            // texte foncé sur fond accentué
-            iconPaint.color = if (theme.dark) Color.BLACK else Color.WHITE
+            iconPaint.color = theme.actionText
         } else {
             iconPaint.color = fg
         }
@@ -325,7 +384,8 @@ class KeyboardView(context: Context) : View(context) {
 
             MotionEvent.ACTION_POINTER_DOWN -> {
                 // frappe rapide : un deuxième doigt valide la touche en cours
-                if (gesturing || accentsOpen) return true
+                // (pendant un balayage d'effacement, il ne fait rien : la fin du balayage se perdait)
+                if (gesturing || accentsOpen || deleteSwiping) return true
                 pressedKey?.let { k ->
                     if (!longPressFired && !spaceSliding && !deleteSwiping && !repeatFired) emit(k)
                 }
@@ -512,7 +572,7 @@ class KeyboardView(context: Context) : View(context) {
             listener?.onShowAccents(k, display, top.toFloat())
         }
         longPressRunnable = r
-        handler.postDelayed(r, LONG_PRESS_MS)
+        handler.postDelayed(r, ScreenReaderParts.longPressMs(LONG_PRESS_MS))
     }
 
     private fun startRepeat(k: Key) {
@@ -524,7 +584,13 @@ class KeyboardView(context: Context) : View(context) {
             }
         }
         repeatRunnable = r
-        handler.postDelayed(r, REPEAT_START_MS)
+        handler.postDelayed(r, ScreenReaderParts.longPressMs(REPEAT_START_MS))
+    }
+
+    /** Un clavier retiré de l'écran n'efface plus rien. */
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        cancelTimers()
     }
 
     private fun cancelTimers() {
@@ -586,5 +652,7 @@ class KeyboardView(context: Context) : View(context) {
         const val TRAIL_POINTS = 48
         const val MIN_POINT_DIST = 2.5f
         const val SPACE_SLIDE_START = 14f
+        /** Contraste minimal d'un caractère de grande taille (WCAG AA). */
+        const val LARGE_TEXT_CONTRAST = 3f
     }
 }

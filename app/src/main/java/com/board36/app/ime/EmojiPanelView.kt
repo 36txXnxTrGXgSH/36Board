@@ -22,7 +22,7 @@ import com.board36.app.engine.Emoji
  * Comme le reste du clavier, tout est dessiné sur un [Canvas] : aucune vue enfant,
  * aucune ressource image, et les couleurs suivent le thème courant.
  */
-class EmojiPanelView(context: Context) : View(context) {
+class EmojiPanelView(context: Context) : View(context), ScreenReaderParts.Host {
 
     interface Listener {
         /** Un emoji a été choisi. */
@@ -83,7 +83,76 @@ class EmojiPanelView(context: Context) : View(context) {
     /** Emoji récemment utilisés, du plus récent au plus ancien. */
     fun setRecents(list: List<String>) {
         recents = list
+        laterRecents = null
         if (category == RECENTS_TAB) scroll = 0f
+        invalidate()
+        screenReader.changed()
+    }
+
+    /**
+     * Un emoji vient de servir. Sur l'onglet des récents, l'ordre ne change qu'en le quittant :
+     * la grille se réordonnait sous le doigt, et le deuxième appui tombait sur un autre emoji.
+     */
+    fun noteRecents(list: List<String>) {
+        if (category == RECENTS_TAB) laterRecents = list else setRecents(list)
+    }
+
+    private var laterRecents: List<String>? = null
+
+    // ------------------------------------------------------------ lecteur d'écran
+
+    private val screenReader = ScreenReaderParts(this, this)
+
+    init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES }
+
+    override fun getAccessibilityNodeProvider() = screenReader
+
+    override fun dispatchHoverEvent(event: MotionEvent) = screenReader.onHover(event) || super.dispatchHoverEvent(event)
+
+    override fun parts(): List<ScreenReaderPart> {
+        val out = ArrayList<ScreenReaderPart>()
+        val tab = width / Emoji.CATEGORIES.size.toFloat()
+        Emoji.CATEGORIES.forEachIndexed { i, c ->
+            out.add(ScreenReaderPart(PART_TAB + i, "Emoji : ${c.label}", i * tab, 0f, (i + 1) * tab, tabHeight, selected = i == category))
+        }
+        val cell = cellSize()
+        val bottom = gridTop() + gridHeight()
+        items().forEachIndexed { i, e ->
+            val left = (i % columns()) * cell
+            val top = gridTop() + (i / columns()) * cell - scroll
+            if (top + cell > gridTop() && top < bottom) {
+                out.add(ScreenReaderPart(PART_EMOJI + i, e, left, maxOf(top, gridTop()), left + cell, minOf(top + cell, bottom), typing = true))
+            }
+        }
+        val y = height - bottomHeight
+        val unit = width / 6f
+        out.add(ScreenReaderPart(PART_LETTERS, "Lettres", 0f, y, unit * 1.5f, height.toFloat()))
+        out.add(ScreenReaderPart(PART_SPACE, "Espace", unit * 1.5f, y, width - unit * 1.5f, height.toFloat(), typing = true))
+        out.add(ScreenReaderPart(PART_DELETE, "Effacer", width - unit * 1.5f, y, width.toFloat(), height.toFloat(), typing = true))
+        return out
+    }
+
+    override fun onPart(id: Int, action: Int?) {
+        val key = when (id) {
+            PART_LETTERS -> Codes.LETTERS
+            PART_SPACE -> Codes.SPACE
+            PART_DELETE -> Codes.DELETE
+            else -> Codes.NONE
+        }
+        listener?.onEmojiFeedback(key)
+        when {
+            key != Codes.NONE -> listener?.onEmojiKey(key)
+            id >= PART_EMOJI -> items().getOrNull(id - PART_EMOJI)?.let { listener?.onEmoji(it) }
+            else -> setCategory(id - PART_TAB)
+        }
+    }
+
+    override fun canScroll(forward: Boolean) = if (forward) scroll < maxScroll() else scroll > 0f
+
+    override fun scroll(forward: Boolean) {
+        scroller.forceFinished(true)
+        val page = maxOf(cellSize(), gridHeight() - cellSize())
+        scroll = (scroll + if (forward) page else -page).coerceIn(0f, maxScroll())
         invalidate()
     }
 
@@ -97,7 +166,10 @@ class EmojiPanelView(context: Context) : View(context) {
         category = index
         scroll = 0f
         scroller.forceFinished(true)
+        laterRecents?.let { recents = it }
+        laterRecents = null
         invalidate()
+        screenReader.changed()
     }
 
     /** Emoji de la catégorie courante, dans l'ordre d'affichage. */
@@ -303,14 +375,17 @@ class EmojiPanelView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                val sliding = !scroller.isFinished
                 scroller.forceFinished(true)
                 velocity?.recycle()
                 velocity = VelocityTracker.obtain().also { it.addMovement(event) }
                 downY = event.y
-                dragging = false
                 pressedTab = tabAt(event.x, event.y)
                 pressedCell = if (pressedTab < 0) cellAt(event.x, event.y) else -1
-                pressedKey = if (pressedTab < 0 && pressedCell < 0) {
+                // poser le doigt pour arrêter la grille n'est pas choisir ce qui passe dessous
+                dragging = sliding && pressedCell >= 0
+                if (dragging) pressedCell = -1
+                pressedKey = if (pressedTab < 0 && pressedCell < 0 && !dragging) {
                     bottomKeyAt(event.x, event.y)
                 } else {
                     Codes.NONE
@@ -421,6 +496,11 @@ class EmojiPanelView(context: Context) : View(context) {
     companion object {
         /** Onglet des emoji récemment utilisés. */
         const val RECENTS_TAB = 0
+        private const val PART_LETTERS = 0
+        private const val PART_SPACE = 1
+        private const val PART_DELETE = 2
+        private const val PART_TAB = 100
+        private const val PART_EMOJI = 1000
         private const val FIRST_REPEAT_MS = 350L
         private const val REPEAT_MS = 60L
         private const val MIN_FLING = 200f

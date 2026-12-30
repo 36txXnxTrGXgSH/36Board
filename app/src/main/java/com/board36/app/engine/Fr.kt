@@ -26,7 +26,24 @@ object Fr {
         'œ', 'Œ' -> "oe"
         'æ', 'Æ' -> "ae"
         'ß' -> "ss"
-        else -> ""
+        else -> if (c.code < 0x80 || !c.isLetter()) "" else foreignBase(c)
+    }
+
+    /**
+     * Lettres d'autres langues, offertes par appui long (« Søren », « Škoda », « Łódź ») : sans
+     * lettre de base elles coupaient le mot en deux, et son début se faisait « corriger ».
+     * Aucune n'est dans le dictionnaire, dont l'ordre ne change donc pas.
+     */
+    private fun foreignBase(c: Char): String = when (c.lowercaseChar()) {
+        'ø' -> "o"
+        'ł' -> "l"
+        'đ', 'ð' -> "d"
+        'ħ' -> "h"
+        'ı' -> "i"
+        'þ' -> "th"
+        'ß' -> "ss"
+        else -> java.text.Normalizer.normalize(c.lowercase(), java.text.Normalizer.Form.NFD)
+            .filter { it in 'a'..'z' }
     }
 
     /** Mot ramené à l'alphabet des touches : minuscules, sans accent, sans ' ni -. */

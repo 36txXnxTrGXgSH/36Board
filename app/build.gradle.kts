@@ -25,8 +25,8 @@ android {
         applicationId = "com.board36.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.15"
+        versionCode = 17
+        versionName = "1.16"
     }
 
     signingConfigs {
@@ -51,6 +51,19 @@ android {
             if (hasReleaseKey) signingConfig = signingConfigs.getByName("release")
         }
     }
+    // Version d'essai de l'audit : identique à la version finale, mais installable À CÔTÉ du
+    // vrai clavier (autre identifiant) et mesurable. Jamais publiée.
+    buildTypes {
+        create("audit") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".audit"
+            versionNameSuffix = "-audit"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+            isProfileable = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

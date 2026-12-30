@@ -1,6 +1,7 @@
 package com.board36.app.engine
 
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Écriture des petits fichiers de données du clavier (dictionnaire personnel, mots
@@ -20,7 +21,8 @@ internal object Storage {
      */
     fun writeAtomically(file: File, content: String) {
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(content)
+        // sync : sans lui, une coupure juste après la bascule peut laisser un fichier vide
+        FileOutputStream(tmp).use { it.write(content.toByteArray()); it.fd.sync() }
         if (tmp.renameTo(file)) return
         // POSIX renomme par-dessus, pas Windows ni certains stockages Android : on efface
         // la cible puis on retente, et en dernier recours on écrit directement.

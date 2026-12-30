@@ -20,7 +20,7 @@ class GestureDecoder(
     private var blocklist: WordBlocklist? = null
 ) {
 
-    fun setDictionary(d: FrenchDictionary?) { dict = d }
+    fun setDictionary(d: FrenchDictionary?) { dict = d; userCacheVersion = -1 }
     fun setUserDictionary(u: UserDictionary?) { user = u; userCacheVersion = -1 }
     fun setBlocklist(b: WordBlocklist?) { blocklist = b }
 
@@ -35,7 +35,11 @@ class GestureDecoder(
     private fun userWords(u: UserDictionary): List<Pair<String, String>> {
         val v = u.version
         if (v != userCacheVersion) {
-            userWords = u.words().map { it to Fr.normalize(it) }
+            // un mot du dictionnaire, ou élidé, est déjà évalué plus haut : le reprendre ici lui
+            // donnait deux places parmi les variantes, et une fréquence inventée
+            userWords = u.trustedWords().filterNot { w ->
+                dict?.let { it.containsExact(w) || it.containsExact(w.lowercase()) || '-' !in w && it.knows(w) } == true
+            }.map { it to Fr.normalize(it) }
             userCacheVersion = v
         }
         return userWords

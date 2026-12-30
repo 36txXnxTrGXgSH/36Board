@@ -16,10 +16,13 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import com.board36.app.data.CacheMarkers
 import com.board36.app.data.Prefs
 import com.board36.app.data.UserData
 import com.board36.app.engine.Emoji
@@ -96,18 +99,35 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             size > MAX_RECENT_GESTURES
     }
 
-    /** Fin de la sélection, telle que rapportée par l'application : ancre de l'effacement. */
-    private var selEnd = 0
-
-    /** Balayage d'effacement en cours (ancre, longueur sélectionnée). */
-    private var deleteAnchor = -1
-    private var deleteSelected = 0
     /**
-     * Texte précédant l'ancre, lu **une seule fois** au début du balayage : une fois la
-     * sélection posée, `getTextBeforeCursor` ne renvoie plus que ce qui précède la
-     * sélection, et les crans suivants porteraient sur le mauvais texte.
+     * Balayage d'effacement en cours.
+     *
+     * [before] est lu **une seule fois**, au début : une fois la sélection posée,
+     * `getTextBeforeCursor` ne renvoie plus que ce qui précède la sélection, et les crans
+     * suivants porteraient sur le mauvais texte.
      */
-    private var deleteBefore = ""
+    private class DeleteSwipe(
+        val before: String,
+        /** Place du curseur donnée par le champ, ou -1 : on efface alors sans montrer. */
+        val anchor: Int,
+        /** Du texte était déjà sélectionné : c'est lui qui part. */
+        val onSelection: Boolean
+    ) {
+        var chars = 0
+    }
+
+    private var deleteSwipe: DeleteSwipe? = null
+
+    /** Change à chaque champ : un tracé décodé trop tard n'est pas pour le champ suivant. */
+    private var fieldSeq = 0
+    /** Un tracé, ou une touche tapée derrière lui. [write] manque tant que le tracé se décode. */
+    private class Turn(val code: Int = Codes.NONE, var write: (() -> Unit)? = null)
+
+    /** Ce qui attend son tour d'être écrit, dans l'ordre du doigt. */
+    private val turns = ArrayDeque<Turn>()
+
+    /** Mot choisi et espace ajoutée par le clavier : une virgule tapée ensuite la reprend. */
+    private var autoSpaced = ""
 
     private var composingAllowed = true
     /**
@@ -117,6 +137,8 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
      * espace = point » (il modifiait le mot de passe sans que cela se voie).
      */
     private var sensitiveField = false
+    /** Champ de nos réglages où l'on ajoute un mot : ni corrigé, ni appris. */
+    private var asTyped = false
     /**
      * Le clavier peut-il retenir ce qui est tapé ici ? Non dans un champ mot de passe, un
      * champ qui refuse les propositions, ou quand l'application demande la navigation privée
@@ -125,6 +147,12 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     private var learningAllowed = true
     /** Bande de suggestions autorisée dans ce champ (plus large que la composition). */
     private var suggestionsAllowed = true
+    /** Champ tout en majuscules (plaque, code) : toutes les lettres le sont, pas la première. */
+    private var allCapsField = false
+    /** L'application attend de vraies touches (terminal, jeu), pas des changements de texte. */
+    private var rawKeys = false
+    /** Pavé d'ouverture : les lettres, ou les chiffres dans un champ de chiffres. */
+    private var homeMode = MODE_LETTERS
     private var mode = MODE_LETTERS
     private var lastSpaceTime = 0L
     private var suggestionSeq = 0
@@ -133,6 +161,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
 
     override fun onCreate() {
         super.onCreate()
+        CacheMarkers.dropStale(dataDir)
         prefs = Prefs(this)
         // mêmes instances que l'écran des réglages : voir UserData
         userDict = UserData.dictionary(this)
@@ -216,20 +245,40 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         resetState()
-        selEnd = info.initialSelEnd.coerceAtLeast(0)
-        deleteAnchor = -1
-        deleteSelected = 0
+        if (!restarting) newField()
+        deleteSwipe = null
+        val type = info.inputType
+        rawKeys = type == InputType.TYPE_NULL
+        allCapsField = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+            type and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS != 0
+        homeMode = when (type and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE,
+            InputType.TYPE_CLASS_DATETIME -> MODE_NUMBERS
+            else -> MODE_LETTERS
+        }
         suggestionsAllowed = allowsSuggestions(info)
         composingAllowed = suggestionsAllowed && allowsComposing(info)
         sensitiveField = isPasswordField(info)
-        learningAllowed = suggestionsAllowed && !sensitiveField &&
+        asTyped = info.privateImeOptions == AS_TYPED
+        learningAllowed = suggestionsAllowed && !sensitiveField && !asTyped &&
             (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) == 0
         // le mode est remis à zéro *avant* applyPreferences, qui reconstruit déjà la
         // disposition : sans cela elle était construite deux fois à chaque ouverture
-        mode = MODE_LETTERS
+        mode = homeMode
         applyPreferences()
         updateShiftFromCaps()
         refreshContext()
+    }
+
+    /** Un tracé encore en décodage n'a plus lieu d'être : son champ est quitté. */
+    private fun newField() {
+        fieldSeq++
+        turns.clear()
+    }
+
+    /** Écrit, dans l'ordre du doigt, tout ce qui est prêt. */
+    private fun takeTurns() {
+        while (turns.firstOrNull()?.write != null) turns.removeFirst().write?.invoke()
     }
 
     /** À chaque apparition du clavier : la place de la barre de navigation est relue. */
@@ -239,6 +288,10 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        // ce qui a été tapé derrière un tracé pas encore décodé appartient à ce champ
+        val late = turns.filter { it.code != Codes.ENTER }.mapNotNull { it.write }
+        newField()
+        late.forEach { it() }
         super.onFinishInputView(finishingInput)
         strip?.hideBlockPrompt()
         runBackground { userDict.save(); blocklist.save() }
@@ -251,6 +304,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         gestureWord = null
         gestureAlternatives = emptyList()
         reselectWord = ""
+        autoSpaced = ""
     }
 
     /** Champs sans aucune proposition : mots de passe, champs qui les refusent. */
@@ -313,8 +367,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
             candidatesStart, candidatesEnd)
-        selEnd = newSelEnd
-        if (deleteAnchor >= 0) return
+        if (deleteSwipe != null) return
 
         // Le curseur a quitté la zone de composition (appui dans le texte, sélection…).
         // `candidatesEnd < 0` = l'application ne suit pas la composition : on ne
@@ -380,6 +433,11 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             it.extraBottomPadding =
                 (prefs.bottomMargin * resources.displayMetrics.density).toInt()
         }
+        if (Build.VERSION.SDK_INT >= 35) {
+            // Android y dessine ses boutons par-dessus notre fond : foncés sur un thème clair
+            val light = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window?.window?.insetsController?.setSystemBarsAppearance(if (theme.dark) 0 else light, light)
+        }
         rebuildLayout()
     }
 
@@ -393,26 +451,39 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             emojiPanel?.desiredHeight = rowHeight() * lettersRowCount()
             return
         }
-        val numberRow = prefs.numberRow && mode == MODE_LETTERS
         val layout = when (mode) {
             MODE_SYMBOLS -> Layouts.symbols(enterLabel())
             MODE_SYMBOLS2 -> Layouts.symbols2(enterLabel())
-            else -> Layouts.letters(numberRow, enterLabel())
+            MODE_NUMBERS -> Layouts.numbers(currentInputEditorInfo?.inputType ?: 0, enterLabel())
+            else -> Layouts.letters(prefs.numberRow, enterLabel())
         }
-        kb.desiredHeight = rowHeight() * layout.rows.size
+        // même hauteur dans tous les modes : passer à ?123 faisait sauter le texte au-dessus
+        kb.desiredHeight = rowHeight() * lettersRowCount()
         kb.setLayout(layout)
     }
 
     /** Nombre de rangées de l'AZERTY courant, rangée de chiffres comprise. */
     private fun lettersRowCount(): Int = if (prefs.numberRow) 5 else 4
 
-    private fun enterLabel(): String? {
+    /** Ce que fait Entrée dans ce champ : une action de l'application, ou null pour aller à la ligne. */
+    private fun enterAction(): Int? {
         val info = currentInputEditorInfo ?: return null
-        return when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
+        if (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return null
+        if (info.actionLabel != null) return info.actionId
+        return (info.imeOptions and EditorInfo.IME_MASK_ACTION).takeUnless {
+            it == EditorInfo.IME_ACTION_NONE || it == EditorInfo.IME_ACTION_UNSPECIFIED
+        }
+    }
+
+    private fun enterLabel(): String? {
+        val action = enterAction() ?: return null
+        currentInputEditorInfo?.actionLabel?.let { return if (it.length in 1..6) it.toString() else "OK" }
+        return when (action) {
             EditorInfo.IME_ACTION_SEARCH -> "OK"
             EditorInfo.IME_ACTION_SEND -> "Envoi"
             EditorInfo.IME_ACTION_GO -> "Aller"
             EditorInfo.IME_ACTION_NEXT -> "Suiv."
+            EditorInfo.IME_ACTION_PREVIOUS -> "Préc."
             EditorInfo.IME_ACTION_DONE -> "OK"
             else -> null
         }
@@ -422,8 +493,8 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
 
     private fun ic(): InputConnection? = currentInputConnection
 
-    /** Mot touché par le curseur et mot précédent, relus dans le champ. */
     /**
+     * Mot touché par le curseur et mot précédent, relus dans le champ.
      * [current] : lettres du mot avant le curseur ; [right] : lettres du même mot après lui.
      * Le curseur est « dans un mot » dès qu'une lettre le suit.
      */
@@ -520,11 +591,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         ic.endBatchEdit()
         // les variantes du tracé suivent le mot : on peut y revenir et choisir encore
         recentGestures.remove(old)?.let { recentGestures[word] = it }
-        val prev = previousWord
-        if (mayLearn()) runBackground {
-            userDict.addWord(word)
-            if (prev.isNotEmpty()) userDict.learnBigram(prev, word)
-        }
+        remember(word, previousWord, chosen = true)
         lastSpaceTime = 0L
     }
 
@@ -555,6 +622,16 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
 
     override fun onKey(code: Int, output: String?) {
         val kb = keyboardView ?: return
+        // un tracé se décode encore : ce qui est tapé après lui s'écrit après lui
+        if (turns.isNotEmpty()) turns.add(Turn(code) { writeKey(code, output) }) else writeKey(code, output)
+        // la majuscule vaut pour une seule lettre, même si celle-ci attend son tour
+        if (kb.shiftState == 1 && code >= 0) {
+            kb.shiftState = 0
+            if (allCapsField) updateShiftFromCaps()
+        }
+    }
+
+    private fun writeKey(code: Int, output: String?) {
         reselectWord = ""
         strip?.hideBlockPrompt()
         when (code) {
@@ -567,7 +644,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             Codes.LETTERS -> { mode = MODE_LETTERS; rebuildLayout(); updateShiftFromCaps() }
             else -> handleText(output ?: return)
         }
-        if (kb.shiftState == 1 && code >= 0) kb.shiftState = 0
+        if (code >= 0 || code == Codes.DELETE || code == Codes.ENTER) autoSpaced = ""
     }
 
     private fun handleText(text: String) {
@@ -619,8 +696,15 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             }
         }
 
-        // Ponctuation, chiffre… : le mot en cours est validé.
-        finishWord(applyCorrection = !c.isDigit() && !liaison)
+        // Ponctuation, chiffre… : le mot en cours est validé. Collé à un chiffre ou à une
+        // arobase, c'est un morceau d'identifiant : ni corrigé, ni appris.
+        val fragment = c.isDigit() || c in "@_/\\"
+        finishWord(applyCorrection = !fragment && !liaison, learn = !fragment)
+        if (c in CLINGING && autoSpaced.isNotEmpty() &&
+            ic.getTextBeforeCursor(autoSpaced.length, 0)?.toString() == autoSpaced
+        ) {
+            ic.deleteSurroundingText(1, 0)
+        }
         ic.commitText(text, 1)
         if (c == '.' || c == '!' || c == '?') updateShiftFromCaps()
         refreshContext()
@@ -648,27 +732,15 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     private fun handleEnter() {
         val ic = ic() ?: return
         finishWord(applyCorrection = true)
-        val info = currentInputEditorInfo
-        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
-        val noEnter = (info?.imeOptions?.and(EditorInfo.IME_FLAG_NO_ENTER_ACTION) ?: 0) != 0
-        if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED && !noEnter) {
-            ic.performEditorAction(action)
-        } else {
-            ic.commitText("\n", 1)
-        }
+        val action = enterAction()
+        if (action != null) ic.performEditorAction(action) else ic.commitText("\n", 1)
         updateShiftFromCaps()
         refreshContext()
     }
 
     private fun handleDelete() {
         val ic = ic() ?: return
-        val selected = ic.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            composing.setLength(0)
-            ic.commitText("", 1)
-            refreshContext()
-            return
-        }
+        if (deleteSelection(ic)) return
         // Un mot tracé s'efface d'un bloc : il a été écrit d'un geste, il part d'un geste.
         if (composing.isNotEmpty() && composing.toString() == gestureWord) {
             composing.setLength(0)
@@ -700,6 +772,15 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         deleteOneCharacter()
     }
 
+    /** Efface le texte sélectionné, s'il y en a. */
+    private fun deleteSelection(ic: InputConnection): Boolean {
+        if (ic.getSelectedText(0).isNullOrEmpty()) return false
+        composing.setLength(0)
+        ic.commitText("", 1)
+        refreshContext()
+        return true
+    }
+
     /**
      * Efface un caractère **tel qu'il s'affiche**. Un emoji vaut souvent plusieurs
      * caractères Java — paire de substitution, teinte de peau, séquence liée par des
@@ -708,8 +789,10 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
     private fun deleteOneCharacter() {
         val ic = ic() ?: return
         val before = ic.getTextBeforeCursor(GRAPHEME_LOOKBACK, 0)?.toString()
-        val n = if (before.isNullOrEmpty()) 1 else lastGraphemeLength(before)
-        ic.deleteSurroundingText(n, 0)
+        // Terminal, jeu, début d'un bloc de notes : rien à retirer ici, mais l'application
+        // attend peut-être la touche elle-même.
+        if (rawKeys || before.isNullOrEmpty()) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+        else ic.deleteSurroundingText(lastGraphemeLength(before), 0)
         updateShiftFromCaps()
         refreshContext()
     }
@@ -732,10 +815,21 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             gestureAlternatives = emptyList()
             ic.finishComposingText()
         }
-        deleteAnchor = selEnd
-        deleteSelected = 0
-        deleteBefore = ic.getTextBeforeCursor(DELETE_LOOKBACK, 0)?.toString() ?: ""
+        val before = ic.getTextBeforeCursor(DELETE_LOOKBACK, 0)?.toString() ?: ""
+        val selected = !ic.getSelectedText(0).isNullOrEmpty()
+        deleteSwipe = DeleteSwipe(before, if (selected) -1 else cursorPosition(ic, before.length), selected)
         strip?.clear()
+    }
+
+    /**
+     * Place du curseur, demandée au champ, ou -1. On ne se fie plus à la dernière place
+     * signalée : un éditeur qui ne signale pas ses déplacements (36Note) perdait un autre
+     * passage que celui qui précède le curseur.
+     */
+    private fun cursorPosition(ic: InputConnection, textBefore: Int): Int {
+        val t = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return -1
+        val position = t.startOffset + t.selectionEnd
+        return if (t.selectionEnd >= 0 && t.selectionStart == t.selectionEnd && position >= textBefore) position else -1
     }
 
     /**
@@ -745,44 +839,43 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
      */
     override fun onDeleteSwipe(steps: Int, toEdge: Boolean) {
         val ic = ic() ?: return
-        if (deleteAnchor < 0) return
-        val before = deleteBefore
-        if (before.isEmpty()) return
+        val s = deleteSwipe ?: return
+        if (s.onSelection) { s.chars = if (steps > 0 || toEdge) 1 else 0; return }
+        if (s.before.isEmpty()) return
 
-        val chars = if (toEdge) before.length else charsForWords(before, wordsForSteps(steps))
-        if (chars == deleteSelected) return
-        deleteSelected = chars
-
-        val start = (deleteAnchor - chars).coerceAtLeast(0)
+        val chars = if (toEdge) s.before.length else charsForWords(s.before, wordsForSteps(steps))
+        if (chars == s.chars) return
+        s.chars = chars
+        if (s.anchor < 0) return
         try {
-            ic.setSelection(start, deleteAnchor)
+            ic.setSelection(s.anchor - chars, s.anchor)
         } catch (_: Exception) {
         }
     }
 
     override fun onDeleteSwipeEnd(commit: Boolean) {
-        val ic = ic()
-        val chars = deleteSelected
-        val anchor = deleteAnchor
-        deleteAnchor = -1
-        deleteSelected = 0
-        deleteBefore = ""
-        if (ic == null) return
-
-        if (!commit || chars <= 0) {
-            if (anchor >= 0) try { ic.setSelection(anchor, anchor) } catch (_: Exception) {}
-            refreshContext()
+        val s = deleteSwipe ?: return
+        deleteSwipe = null
+        val ic = ic() ?: return
+        if (s.onSelection) {
+            if (commit && s.chars > 0) deleteSelection(ic)
             return
         }
         val selection = ic.getSelectedText(0)
-        if (!selection.isNullOrEmpty()) {
-            ic.commitText("", 1)
-        } else {
+        when {
+            !commit || s.chars <= 0 -> putCursorBack(ic, s)
+            // ce qui est sélectionné est bien ce que l'on a montré : ça part
+            selection?.toString() == s.before.takeLast(s.chars) -> ic.commitText("", 1)
             // l'application ne suit pas la sélection : on efface directement
-            if (anchor >= 0) try { ic.setSelection(anchor, anchor) } catch (_: Exception) {}
-            ic.deleteSurroundingText(chars, 0)
+            selection.isNullOrEmpty() -> { putCursorBack(ic, s); ic.deleteSurroundingText(s.chars, 0) }
+            // autre chose est sélectionné : mieux vaut ne rien effacer
+            else -> putCursorBack(ic, s)
         }
         refreshContext()
+    }
+
+    private fun putCursorBack(ic: InputConnection, s: DeleteSwipe) {
+        if (s.anchor >= 0) try { ic.setSelection(s.anchor, s.anchor) } catch (_: Exception) {}
     }
 
     /** Nombre de mots couverts par [steps] crans : lent au début, plus large ensuite. */
@@ -798,23 +891,25 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         var i = before.length
         var found = 0
         while (i > 0 && found < words) {
-            while (i > 0 && !Fr.isWordChar(before[i - 1])) i--
+            while (i > 0 && !isWordOrNumber(before[i - 1])) i--
             if (i == 0) break
-            while (i > 0 && Fr.isWordChar(before[i - 1])) i--
+            while (i > 0 && isWordOrNumber(before[i - 1])) i--
             found++
         }
         return before.length - i
     }
 
+    private fun isWordOrNumber(c: Char) = Fr.isWordChar(c) || c.isLetterOrDigit()
+
     /** Valide le mot en cours, avec correction automatique si demandée. */
-    private fun finishWord(applyCorrection: Boolean) {
+    private fun finishWord(applyCorrection: Boolean, learn: Boolean = true) {
         val ic = ic() ?: return
         if (composing.isEmpty()) return
         val typed = composing.toString()
         val fromGesture = typed == gestureWord
         var out = typed
         // un mot tracé vient déjà du décodeur : on ne le « corrige » pas une seconde fois
-        if (applyCorrection && !fromGesture && prefs.autoCorrect && prefs.suggestions) {
+        if (applyCorrection && !fromGesture && !asTyped && prefs.autoCorrect && prefs.suggestions) {
             suggester.suggest(typed, previousWord, 3).autoCorrect?.let { out = it }
         }
         if (out != typed) ic.setComposingText(out, 1)
@@ -822,21 +917,24 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         composing.setLength(0)
         gestureWord = null
         gestureAlternatives = emptyList()
-        learn(out, previousWord)
+        if (learn) remember(out, previousWord, chosen = false)
         previousWord = out
         contextWord = ""
     }
 
-    private fun learn(committed: String, previous: String) {
+    /**
+     * Retient [word] s'il n'est pas français, et son enchaînement avec [previous].
+     * [chosen] : l'utilisateur l'a désigné lui-même, il sert tout de suite ; sinon il faudra
+     * l'avoir écrit deux fois, une faute ne se corrigeant plus une fois retenue.
+     */
+    private fun remember(word: String, previous: String, chosen: Boolean) {
         if (!mayLearn()) return
-        val d = dict
         runBackground {
-            if (committed.length >= 2 && committed.all { Fr.isWordChar(it) }) {
-                val known = d?.containsExact(committed) == true ||
-                    d?.containsExact(committed.lowercase()) == true
-                if (!known) userDict.learnWord(committed)
+            val d = dict ?: return@runBackground
+            if (word.length >= 2 && word.all { Fr.isWordChar(it) } && !d.knows(word)) {
+                if (chosen) userDict.addWord(word) else userDict.learnWord(word)
             }
-            if (previous.isNotEmpty()) userDict.learnBigram(previous, committed)
+            if (previous.isNotEmpty()) userDict.learnBigram(previous, word)
         }
     }
 
@@ -900,25 +998,27 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         val seq = ++suggestionSeq
         val prev = previousWord
         val composingNow = composing.isNotEmpty()
+        val upper = allUpper()
         runBackground {
             val r = suggester.suggest(word, prev, 3)
+            val words = if (upper) r.words.map { it.uppercase() } else r.words
+            val auto = if (upper) r.autoCorrect?.uppercase() else r.autoCorrect
             runMain {
                 if (seq != suggestionSeq) return@runMain
                 if (word.isEmpty()) {
-                    st.setSuggestions(r.words, -1)
+                    st.setSuggestions(words, -1)
                     return@runMain
                 }
                 val list = ArrayList<String>(3)
                 var highlight = -1
-                val auto = r.autoCorrect
                 if (auto != null && composingNow && prefs.autoCorrect) {
                     list.add(word)
                     list.add(auto)
                     highlight = 1
-                    r.words.firstOrNull { it != auto && it != word }?.let { list.add(it) }
+                    words.firstOrNull { it != auto && it != word }?.let { list.add(it) }
                 } else {
                     list.add(word)
-                    list.addAll(r.words.filter { it != word })
+                    list.addAll(words.filter { it != word })
                 }
                 st.setSuggestions(list.distinct().take(3), highlight)
             }
@@ -931,7 +1031,6 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             replaceReselected(word)
             return
         }
-        val typed = if (composing.isNotEmpty()) composing.toString() else contextWord
 
         // Ce qui suit le curseur décide de l'espace : ne pas en ajouter un deuxième,
         // ne pas en insérer avant une ponctuation.
@@ -962,19 +1061,16 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
             Suivi.RIEN -> ic.commitText(" ", 1)
         }
         ic.endBatchEdit()
+        autoSpaced = if (suivi == Suivi.RIEN) "$word " else ""
 
         gestureWord = null
         gestureAlternatives = emptyList()
         contextWord = ""
         lastSpaceTime = System.currentTimeMillis()
 
-        val prev = previousWord
         // le choix d'une proposition est un apprentissage comme un autre : il obéit au
-        // réglage et au type de champ (il contournait les deux)
-        if (mayLearn()) runBackground {
-            if (word != typed) userDict.addWord(word) else userDict.learnWord(word)
-            if (prev.isNotEmpty()) userDict.learnBigram(prev, word)
-        }
+        // réglage et au type de champ
+        remember(word, previousWord, chosen = true)
         previousWord = word
 
         updateShiftFromCaps()
@@ -992,7 +1088,8 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         runBackground { blocklist.save() }
 
         val restantes = gestureAlternatives.filterNot { blocklist.isBlocked(it) }
-        val remplacable = composing.isNotEmpty() && composing.toString() == word
+        // un mot tapé lettre à lettre reste : on refuse la proposition, pas ce qu'on écrit
+        val remplacable = composing.isNotEmpty() && composing.toString() == word && word == gestureWord
         if (remplacable) {
             val ic = ic()
             val remplacant = restantes.firstOrNull()
@@ -1031,7 +1128,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
      */
     private fun openEmoji() {
         if (mode == MODE_EMOJI) {
-            mode = MODE_LETTERS
+            mode = homeMode
             rebuildLayout()
             updateShiftFromCaps()
             refreshContext()
@@ -1052,6 +1149,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         gestureAlternatives = emptyList()
         contextWord = ""
         previousWord = ""
+        autoSpaced = ""
         lastSpaceTime = 0L
         noteRecentEmoji(emoji)
         strip?.clear()
@@ -1059,9 +1157,9 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
 
     override fun onEmojiKey(code: Int) {
         when (code) {
-            Codes.LETTERS -> { mode = MODE_LETTERS; rebuildLayout(); updateShiftFromCaps() }
+            Codes.LETTERS -> { mode = homeMode; rebuildLayout(); updateShiftFromCaps() }
             Codes.SPACE -> { ic()?.commitText(" ", 1); refreshContext() }
-            Codes.DELETE -> deleteOneCharacter()
+            Codes.DELETE -> ic()?.let { if (!deleteSelection(it)) deleteOneCharacter() }
         }
     }
 
@@ -1074,7 +1172,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         val list = (listOf(emoji) + prefs.recentEmoji.filterNot { it == emoji })
             .take(Prefs.MAX_RECENT_EMOJI)
         prefs.recentEmoji = list
-        emojiPanel?.setRecents(list)
+        emojiPanel?.noteRecents(list)
     }
 
     // ------------------------------------------------------------ swipe
@@ -1094,20 +1192,38 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         // disposition réécrirait sa géométrie sous les pieds du décodeur. On en fige une copie.
         val snapshot = geo.copy()
         val shifted = (keyboardView?.shiftState ?: 0) > 0
+        val upper = allUpper()
+        // la majuscule est prise par ce tracé, pas par ce qui sera tapé avant son décodage
+        val spent = shifted && !upper
+        if (spent) keyboardView?.shiftState = 0
+        val field = fieldSeq
         suggestionSeq++   // annule les suggestions en attente
+        val turn = Turn()
+        turns.add(turn)
         runBackground {
-            val words = decoder.decode(xs, ys, count, snapshot)
-            runMain { if (words.isNotEmpty()) insertGestureWord(words, shifted) }
+            val words = try { decoder.decode(xs, ys, count, snapshot) } catch (_: Exception) { emptyList() }
+            runMain {
+                // le champ a changé pendant le décodage : ce mot n'était pas pour celui-ci
+                if (field != fieldSeq) return@runMain
+                turn.write = {
+                    if (words.isEmpty()) { if (spent && turns.isEmpty()) keyboardView?.shiftState = 1 }
+                    else if (!sensitiveField) insertGestureWord(
+                        if (upper) words.map { it.uppercase() } else if (shifted) words.map { Fr.capitalize(it) } else words)
+                }
+                takeTurns()
+            }
         }
     }
+
+    /** Majuscules verrouillées, ou champ tout en majuscules. */
+    private fun allUpper(): Boolean = (keyboardView?.shiftState ?: 0).let { it == 2 || it == 1 && allCapsField }
 
     /**
      * Le mot tracé est posé **en composition** : toucher une variante le remplace
      * proprement, et valider ajoute l'espace, comme pour un mot tapé.
      */
-    private fun insertGestureWord(words: List<String>, shifted: Boolean) {
+    private fun insertGestureWord(alternatives: List<String>) {
         val ic = ic() ?: return
-        val alternatives = if (shifted) words.map { Fr.capitalize(it) } else words
         val word = alternatives.first()
 
         ic.beginBatchEdit()
@@ -1137,7 +1253,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         contextWord = if (composingAllowed) "" else word
         strip?.setSuggestions(alternatives.take(3), 0)
         updateHighlightedLetters()
-        if ((keyboardView?.shiftState ?: 0) == 1) keyboardView?.shiftState = 0
+        autoSpaced = ""
     }
 
     // ------------------------------------------------------------ retours
@@ -1213,7 +1329,7 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         val kb = keyboardView ?: return
         if (kb.shiftState == 2) return
         if (!prefs.autoCap) return
-        if (composing.isNotEmpty()) return
+        if (composing.isNotEmpty() && !allCapsField) return
         val info = currentInputEditorInfo ?: return
         if (info.inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return
         val caps = ic()?.getCursorCapsMode(info.inputType) ?: 0
@@ -1249,6 +1365,11 @@ open class Board36Service : InputMethodService(), KeyboardView.Listener,
         const val MODE_SYMBOLS = 1
         const val MODE_SYMBOLS2 = 2
         const val MODE_EMOJI = 3
+        const val MODE_NUMBERS = 4
+        /** Champ de nos réglages où l'on ajoute un mot : il se garde tel que tapé. */
+        const val AS_TYPED = "com.board36.app.asTyped"
+        /** Signes collés au mot qui les précède, en français. */
+        const val CLINGING = ",.…)"
         const val DOUBLE_SPACE_MS = 900L
         const val CONTEXT_LOOKBACK = 64
         /** Assez de texte pour reconnaître le dernier signe affiché, emoji compris. */

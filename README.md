@@ -32,6 +32,8 @@ peut quitter le téléphone.
 - **Apprentissage** : dictionnaire personnel (mots + enchaînements) stocké localement,
   consultable et modifiable dans l'application.
 - **Accents par appui long** sur chaque lettre (é è ê ë, à â, ç, ù û…).
+- **Pavé de chiffres** dans les champs qui en attendent : nombre, montant, téléphone, date, code PIN.
+- **Lecteur d'écran** : avec TalkBack, chaque touche, proposition et emoji est annoncé et s'utilise.
 - **Emoji** : plus de 1 300 emoji embarqués, rangés en neuf familles, avec les derniers
   utilisés en tête. Le bouton reste à gauche de la bande de propositions, à un doigt, et
   ce que la police du téléphone ne sait pas dessiner n'est pas proposé.
@@ -126,16 +128,19 @@ engine/   Fr, FrenchDictionary, GestureDecoder, Suggester, UserDictionary,
           WordBlocklist, KeyGeometry, AzertyModel, Storage, Emoji
 ime/      Board36Service (InputMethodService), KeyboardView, SuggestionStripView,
           EmojiPanelView, PopupOverlayView, InputRootView, Layouts, Keys,
-          KeyboardLayout, KeyboardTheme, ThemeBuilder
+          KeyboardLayout, KeyboardTheme, ThemeBuilder, ScreenReaderParts
 ui/       MainActivity (réglages Compose Material 3, dictionnaire personnel,
           mots bloqués), ThemeScreen
-data/     Prefs
+data/     Prefs, UserData, CacheMarkers
 test/     dictionnaire, décodeur gestuel, suggestions, dispositions, emoji,
           performances, parcours de saisie réels, rendu des vues en PNG
           (Robolectric, mode graphique natif)
 ```
 
 ## Données
+
+Fichiers enregistrés par l'application : [docs/DATA_MODEL.md](docs/DATA_MODEL.md). Reprendre le projet : [docs/AI_CONTEXT.md](docs/AI_CONTEXT.md).
+Versions : [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 - Lexique 3.83 — New & Pallier, lexique.org — licence CC BY-SA 4.0.
 - FrequencyWords (OpenSubtitles 2018, fr) — hermitdave — listes de mots sous licence CC BY-SA 4.0.

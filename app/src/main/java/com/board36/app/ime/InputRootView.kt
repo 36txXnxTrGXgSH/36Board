@@ -7,6 +7,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.annotation.RequiresApi
 
 /**
  * Racine de la vue de saisie : une colonne (suggestions + clavier) et, par-dessus,
@@ -23,8 +24,13 @@ import android.widget.FrameLayout
  */
 class InputRootView(context: Context) : FrameLayout(context) {
 
-    /** Place réservée à la barre de navigation (en bas, ou sur le côté en paysage). */
-    private var nav: Insets = Insets.NONE
+    /**
+     * Place réservée à la barre de navigation (en bas, ou sur le côté en paysage). En nombres :
+     * `Insets` n'est publique que depuis Android 10, et cette vue s'ouvre dès Android 8.
+     */
+    private var navLeft = 0
+    private var navRight = 0
+    private var navBottom = 0
 
     /**
      * Marge réglée par l'utilisateur, en pixels. Elle s'ajoute à l'encart système : sur
@@ -35,9 +41,9 @@ class InputRootView(context: Context) : FrameLayout(context) {
         set(v) { field = v; applyPadding() }
 
     private fun applyPadding() {
-        val l = nav.left
-        val r = nav.right
-        val b = nav.bottom + extraBottomPadding
+        val l = navLeft
+        val r = navRight
+        val b = navBottom + extraBottomPadding
         if (paddingLeft != l || paddingRight != r || paddingBottom != b) setPadding(l, 0, r, b)
     }
 
@@ -70,18 +76,23 @@ class InputRootView(context: Context) : FrameLayout(context) {
         requestApplyInsets()
     }
 
+    @RequiresApi(35)
     private fun useInsets(insets: Insets) {
-        if (insets == nav) return
-        nav = insets
+        navLeft = insets.left
+        navRight = insets.right
+        navBottom = insets.bottom
         applyPadding()
     }
 
     /** Plus grand encart de barre de navigation connu, qu'elle soit déclarée visible ou non. */
+    @RequiresApi(35)
     private fun navigationInsets(dispatched: WindowInsets?): Insets {
         val type = WindowInsets.Type.navigationBars()
         var best = Insets.NONE
         dispatched?.let {
-            best = Insets.max(best, it.getInsets(type))
+            // En navigation par gestes, Android dessine sous le clavier deux boutons (le fermer,
+            // en changer) : leur place est annoncée à part, et ils débordaient sur les touches.
+            best = Insets.max(best, it.getInsets(type or WindowInsets.Type.captionBar()))
             best = Insets.max(best, it.getInsetsIgnoringVisibility(type))
         }
         try {

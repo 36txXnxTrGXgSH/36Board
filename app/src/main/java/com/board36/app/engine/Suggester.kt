@@ -28,8 +28,8 @@ class Suggester(
 
     fun suggest(typed: String, previousWord: String?, max: Int = 3): SuggestionResult {
         if (typed.isEmpty()) {
-            val next = previousWord?.let { user.nextWords(it, max) } ?: emptyList()
-            return SuggestionResult(next, null, true)
+            val next = previousWord?.let { user.nextWords(it, max + 6) } ?: emptyList()
+            return SuggestionResult(next.filterNot { blocklist?.isBlocked(it) == true }.take(max), null, true)
         }
 
         // Mots élidés (« j'ai », « l'école », « aujourd'hui ») : la recherche porte sur
@@ -95,8 +95,9 @@ class Suggester(
 
         val d = dict
         val norm = Fr.normalize(typed)
-        val typedValid = (d?.containsExact(typed.lowercase()) ?: false) ||
-            (d?.containsExact(typed) ?: false) || user.contains(typed)
+        // « la-bas » se compose de deux mots français, mais c'est « là-bas » qui existe
+        val typedValid = user.isTrusted(typed) ||
+            d != null && norm !in NOT_FRENCH && d.knows(typed, anyCompound = true) && !d.lacksAccents(typed)
 
         if (d == null || norm.isEmpty()) {
             return SuggestionResult(emptyList(), null, typedValid)
@@ -115,24 +116,46 @@ class Suggester(
         }
 
         // 1. Complétions exactes par préfixe.
-        d.forEachWithPrefix(norm, PREFIX_SCAN_LIMIT) { i ->
-            val w = d.word(i)
+        val longer = Best(COMPLETIONS_KEPT)
+        var bestLonger = 0f
+        d.forEachWithPrefix(norm, Int.MAX_VALUE) { i ->
             val extra = d.normLength(i) - norm.length
-            var s = ln(d.freq(i).toFloat() + 1f) - 0.55f * extra
+            val f = ln(d.freq(i).toFloat() + 1f)
             if (extra == 0) {
-                s += 6f
-                if (w == typed || w == typed.lowercase()) s += 2.5f
-            } else if (reselection) {
-                s -= RESELECTION_LONGER_PENALTY
+                val w = d.word(i)
+                offer(w, f + 6f + if (w == typed || w == typed.lowercase()) 2.5f else 0f)
+            } else {
+                bestLonger = maxOf(bestLonger, f)
+                longer.add(i, f - 0.55f * extra - if (reselection) RESELECTION_LONGER_PENALTY else 0f)
             }
-            offer(w, s)
+        }
+        longer.forEach { i, s -> offer(d.word(i), s) }
+
+        // Apostrophe oubliée : « cetait », « lheure ».
+        if (!typedValid) for (head in FORGOTTEN_HEADS) {
+            if (!norm.startsWith(head)) continue
+            val tail = norm.substring(head.length)
+            // « c' » ne va que devant « être » : « cavion » est une faute dans « avion »
+            if (tail !in SHORT_TAILS.getValue(head) &&
+                (head == "c" || tail.length < LONG_TAIL || tail[0] !in VOWELS)) continue
+            val i = d.indexOfNorm(tail)
+            if (i >= 0 && d.freq(i) >= FORGOTTEN_MIN_FREQ) offer("$head'${d.word(i)}", ln(d.freq(i).toFloat() + 1f) + 5f)
         }
 
-        // 2. Mots personnels.
-        for (w in user.startingWith(norm, 5)) {
+        // 2. Mots personnels. Ceux du dictionnaire gardent leur vraie fréquence, à peine relevée :
+        // les faire passer devant tout, c'était proposer « pompe » avant « pour ».
+        for (w in user.startingWith(norm, USER_KEPT)) {
             val extra = Fr.normalize(w).length - norm.length
-            offer(w, 11f + user.countOf(w).coerceAtMost(20) * 0.2f - 0.55f * extra +
-                (if (extra == 0) 6f else 0f))
+            val count = user.countOf(w).coerceAtMost(20)
+            val known = d.indexOfExact(w).takeIf { it >= 0 } ?: d.indexOfExact(w.lowercase())
+            val weight = when {
+                known >= 0 -> ln(d.freq(known).toFloat() + 1f) + count * 0.1f
+                // « abonne-toi » : aussi courant que son mot principal
+                d.knows(w) -> ln(d.freqOfParts(w).toFloat() + 1f) + count * 0.1f
+                else -> 11f + count * 0.2f
+            }
+            offer(if (known >= 0) d.word(known) else w,
+                weight - 0.55f * extra + (if (extra == 0) 6f else 0f))
         }
 
         // 3. Corrections à une modification près.
@@ -153,7 +176,7 @@ class Suggester(
         val rankedCorrections = corrections.entries.sortedByDescending { it.value }
         val scores = HashMap<String, Float>(completions.size + corrections.size)
         scores.putAll(corrections)
-        for ((k, v) in completions) if ((scores[k] ?: Float.MIN_VALUE) < v) scores[k] = v
+        for ((k, v) in completions) if ((scores[k] ?: Float.NEGATIVE_INFINITY) < v) scores[k] = v
         // pendant la frappe : d'abord les complétions du mot en cours, puis les corrections ;
         // sur un mot déjà écrit, tout se classe ensemble, à la vraisemblance
         val ranked = if (reselection) {
@@ -169,13 +192,17 @@ class Suggester(
         // Correction automatique : seulement si le mot tapé n'existe pas et si la
         // meilleure proposition est nettement plus probable.
         var auto: String? = null
-        if (!typedValid && cased.isNotEmpty()) {
+        // Un mot fini par un trait d'union ou une apostrophe attend sa suite.
+        if (!typedValid && cased.isNotEmpty() && Fr.isLetter(typed.last())) {
             val best = scores.entries
                 .filterNot { blocked?.isBlocked(applyCase(typed, it.key)) == true }
-                .maxByOrNull { it.value }?.key ?: ranked.first()
+                .filter { mayReplace(norm, it.key, bestLonger, d) }
+                .maxByOrNull { it.value }?.key
             val bestScore = scores[best] ?: 0f
-            val sameLetters = Fr.normalize(best) == norm
-            if (!sameLetters && bestScore >= AUTOCORRECT_MIN_SCORE && norm.length >= 3) {
+            val sameLetters = best != null && Fr.normalize(best) == norm
+            if (best == null) {
+                auto = null
+            } else if (!sameLetters && bestScore >= AUTOCORRECT_MIN_SCORE && norm.length >= 3) {
                 auto = applyCase(typed, best)
             } else if (sameLetters && best.lowercase() != typed.lowercase()) {
                 // même suite de lettres : on ne fait que rétablir les accents
@@ -184,6 +211,36 @@ class Suggester(
         }
 
         return SuggestionResult(cased.take(max), auto, typedValid)
+    }
+
+    /**
+     * [word] peut-il remplacer [norm] sans qu'on l'ait demandé ? Une lettre oubliée à la fin, oui.
+     * Mais « bonj » est le début de « bonjour », pas une faute dans « bon » : tant que la suite
+     * est plausible, seule une correction bien plus courante l'emporte.
+     */
+    private fun mayReplace(norm: String, word: String, bestLonger: Float, d: FrenchDictionary): Boolean {
+        val n = Fr.normalize(word)
+        if (n.startsWith(norm)) return n.length <= norm.length + 1
+        val i = d.indexOfExact(word)
+        return i >= 0 && ln(d.freq(i).toFloat() + 1f) >= bestLonger + AUTOCORRECT_MARGIN
+    }
+
+    /** Les [size] meilleurs indices vus, sans créer un seul mot. */
+    private class Best(private val size: Int) {
+        private val ids = IntArray(size)
+        private val scores = FloatArray(size)
+        private var n = 0
+
+        fun add(id: Int, score: Float) {
+            if (n == size && score <= scores[n - 1]) return
+            var p = if (n < size) n++ else n - 1
+            while (p > 0 && scores[p - 1] < score) {
+                scores[p] = scores[p - 1]; ids[p] = ids[p - 1]; p--
+            }
+            scores[p] = score; ids[p] = id
+        }
+
+        fun forEach(action: (Int, Float) -> Unit) { for (i in 0 until n) action(ids[i], scores[i]) }
     }
 
     /** Applique la casse du mot tapé (Majuscule initiale, TOUT EN MAJUSCULES) à la proposition. */
@@ -258,7 +315,12 @@ class Suggester(
     }
 
     companion object {
-        const val PREFIX_SCAN_LIMIT = 4000
+        /**
+         * Complétions gardées après avoir parcouru **tout** le préfixe. S'arrêter aux 4 000
+         * premiers mots, dans l'ordre alphabétique, écartait « pour », « est » ou « rien ».
+         */
+        const val COMPLETIONS_KEPT = 40
+        const val USER_KEPT = 12
         const val FUZZY_SCAN_LIMIT = 40
         const val FUZZY_PENALTY = 4.5f
         /** Sur un mot déjà écrit, un mot plus long est une suite, rarement ce que l'on voulait. */
@@ -266,8 +328,27 @@ class Suggester(
         const val MIN_FUZZY_LEN = 3
         const val MAX_FUZZY_LEN = 16
         const val AUTOCORRECT_MIN_SCORE = 8.5f
+        /** Avance (en logarithme de fréquence) d'une correction sur la suite la plus plausible. */
+        const val AUTOCORRECT_MARGIN = 2f
         const val ALPHABET = "abcdefghijklmnopqrstuvwxyz"
         /** Élisions du français : la partie avant l'apostrophe. */
+        /** Débuts de mots dont on oublie l'apostrophe, et leurs suites trop courtes pour être devinées sans liste. */
+        private val SHORT_TAILS = mapOf(
+            "c" to setOf("est", "etait", "etaient"), "j" to setOf("ai", "en"), "l" to setOf("eau", "air", "age", "ami"),
+            "d" to setOf("un", "une", "eau"), "s" to setOf("il", "ils", "est"), "n" to setOf("est", "as"),
+            "m" to setOf("est"), "t" to setOf("es", "est"), "qu" to setOf("il", "ils", "un", "une", "on")
+        )
+        private val FORGOTTEN_HEADS = SHORT_TAILS.keys
+
+        /** Fautes courantes entrées dans le dictionnaire avec les sous-titres dont il est tiré. */
+        private val NOT_FRENCH = setOf(
+            "cest", "cetait", "sest", "nest", "netait", "dun", "quil", "quils", "quon", "sil", "sils", "jai", "jen",
+            "jaime", "javais", "taime", "daccord", "nimporte", "sagit", "detre", "daller", "largent", "lamour", "lair"
+        )
+        private const val VOWELS = "aeiouyh"
+        private const val LONG_TAIL = 4
+        private const val FORGOTTEN_MIN_FREQ = 300
+
         val ELISIONS = setOf(
             "j", "l", "d", "n", "m", "t", "s", "c", "qu", "z",
             "jusqu", "lorsqu", "puisqu", "quoiqu", "quelqu", "presqu", "entr",

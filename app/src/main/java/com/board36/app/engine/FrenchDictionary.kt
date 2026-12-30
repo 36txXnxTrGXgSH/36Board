@@ -90,26 +90,83 @@ class FrenchDictionary(
         return -1
     }
 
-    /** Le mot existe-t-il tel quel (accents compris) ? */
-    fun containsExact(w: String): Boolean {
+    /**
+     * Le mot est-il français, seul ou par ses parties ? « l'école » et « dit-il » ne sont pas
+     * dans la liste, mais chacun de leurs morceaux l'est.
+     * @param anyCompound accepte aussi « porte-bidule » : deux mots connus qui n'en font pas un connu.
+     */
+    fun knows(word: String, anyCompound: Boolean = false): Boolean {
+        if (containsExact(word)) return true
+        val w = word.lowercase()
+        if (containsExact(w)) return true
+        var start = 0
+        var afterHyphen = false
+        for (i in 0..w.length) {
+            val sep = if (i < w.length) w[i] else '-'
+            if (sep != '-' && sep != '\'' && sep != '\u2019') continue
+            if (i == w.length && start == 0) return false
+            val part = w.substring(start, i)
+            val known = when {
+                part.isEmpty() -> false
+                sep != '-' -> part in Suggester.ELISIONS
+                afterHyphen && !anyCompound -> part in ENCLITICS
+                else -> containsExact(part) || part in ENCLITICS
+            }
+            if (!known) return false
+            if (sep == '-') afterHyphen = true
+            start = i + 1
+        }
+        return true
+    }
+
+    /** « la-bas » : absent, alors que le même mot existe avec ses accents. */
+    fun lacksAccents(typed: String): Boolean {
+        val w = typed.lowercase()
+        if ('-' !in w || containsExact(w)) return false
         val n = Fr.normalize(w)
-        if (n.isEmpty()) return false
+        var i = lowerBound(n)
+        while (i < size && normLength(i) == n.length && startsWith(i, n)) {
+            val other = word(i++)
+            if (other.length == w.length && other.indices.all { (other[it] == '-') == (w[it] == '-') }) return true
+        }
+        return false
+    }
+
+    /** Fréquence du morceau le plus long d'un mot composé : ce qu'il dit, sans son « -toi » ni son « l' ». */
+    fun freqOfParts(word: String): Int {
+        val part = word.lowercase().split('-', '\'', '\u2019').maxByOrNull { it.length } ?: return 0
+        val i = indexOfExact(part)
+        return if (i >= 0) freqs[i] else 0
+    }
+
+    /** Le mot existe-t-il tel quel (accents compris) ? */
+    fun containsExact(w: String): Boolean = indexOfExact(w) >= 0
+
+    fun indexOfExact(w: String): Int {
+        val n = Fr.normalize(w)
+        if (n.isEmpty()) return -1
         var i = lowerBound(n)
         while (i < size && normLength(i) == n.length && startsWith(i, n)) {
             if (wordLength(i) == w.length) {
                 var same = true
                 val off = offsets[i]
                 for (k in w.indices) if (chars[off + k] != w[k]) { same = false; break }
-                if (same) return true
+                if (same) return i
             }
             i++
         }
-        return false
+        return -1
     }
 
     companion object {
 
         const val BUCKETS = 26 * 26
+
+        /** Ce qui suit un trait d'union sans former un nouveau mot : « dit-il », « prends-en ». */
+        private val ENCLITICS = setOf(
+            "je", "tu", "il", "elle", "on", "nous", "vous", "ils", "elles", "ce", "t",
+            "moi", "toi", "lui", "leur", "le", "la", "les", "y", "en", "ci", "là"
+        )
 
         fun bucketKey(first: Int, last: Int): Int = first * 26 + last
 

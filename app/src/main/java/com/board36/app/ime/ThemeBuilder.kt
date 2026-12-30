@@ -76,8 +76,8 @@ object ThemeBuilder {
             actionKey = accent,
             actionKeyPressed = shade(accent, way * 0.07f),
             text = textC,
-            secondaryText = blend(textC, keyC, 0.42f),
-            actionText = if (luminance(accent) > 0.55f) 0xFF101214.toInt() else Color.WHITE,
+            secondaryText = quieter(textC, keyC),
+            actionText = if (contrastRatio(INK, accent) >= contrastRatio(Color.WHITE, accent)) INK else Color.WHITE,
             accent = accent,
             trail = accent,
             popupBackground = shade(keyC, way * 0.07f),
@@ -89,6 +89,32 @@ object ThemeBuilder {
         build(palette.background, palette.key, palette.text, palette.accent, contrast)
 
     // ------------------------------------------------------------ couleurs
+
+    private val INK = 0xFF101214.toInt()
+
+    /** Contraste minimal d'un texte ordinaire (WCAG AA). */
+    const val READABLE = 4.5f
+
+    /** Texte secondaire : atténué vers la touche, sans devenir illisible dessus. */
+    private fun quieter(text: Int, key: Int): Int {
+        var ratio = 0.42f
+        while (ratio > 0f) {
+            val c = blend(text, key, ratio)
+            if (contrastRatio(c, key) >= READABLE) return c
+            ratio -= 0.03f
+        }
+        return text
+    }
+
+    /** [color] telle quelle si elle se lit sur [on], sinon poussée vers le noir ou le blanc. */
+    fun readable(color: Int, on: Int, contrast: Float = READABLE): Int {
+        val target = if (contrastRatio(Color.BLACK, on) >= contrastRatio(Color.WHITE, on)) Color.BLACK else Color.WHITE
+        for (step in 0..20) {
+            val c = blend(color, target, step / 20f)
+            if (contrastRatio(c, on) >= contrast) return c
+        }
+        return target
+    }
 
     /** Éclaircit ([amount] > 0) ou assombrit une couleur, en restant dans les bornes. */
     fun shade(color: Int, amount: Float): Int {

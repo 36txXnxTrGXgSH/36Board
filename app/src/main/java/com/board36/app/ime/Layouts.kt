@@ -1,5 +1,7 @@
 package com.board36.app.ime
 
+import android.text.InputType
+
 /**
  * Dispositions du clavier. L'AZERTY suit la disposition française usuelle :
  * AZERTYUIOP / QSDFGHJKLM / (maj) WXCVBN ' (suppr).
@@ -84,6 +86,37 @@ object Layouts {
                 style = KeyStyle.ACTION, icon = if (enterLabel == null) KeyIcon.ENTER else KeyIcon.NONE)
         )
     )
+
+    /**
+     * Pavé des champs de chiffres : code reçu par SMS, montant, téléphone, date. La colonne de
+     * droite garde Retour arrière et Entrée à la même place que sur les autres pages.
+     */
+    fun numbers(inputType: Int, enterLabel: String? = null): KeyboardLayout {
+        fun digits(s: String) = s.map { Key(code = it.code, label = it.toString()) }
+        val delete = Key(Codes.DELETE, style = KeyStyle.FUNCTION, icon = KeyIcon.DELETE, repeatable = true)
+        val letters = Key(Codes.LETTERS, label = "ABC", style = KeyStyle.FUNCTION)
+        val enter = Key(Codes.ENTER, label = enterLabel ?: "", style = KeyStyle.ACTION,
+            icon = if (enterLabel == null) KeyIcon.ENTER else KeyIcon.NONE)
+        val kind = inputType and InputType.TYPE_MASK_CLASS
+        val secret = kind == InputType.TYPE_CLASS_NUMBER &&
+            inputType and InputType.TYPE_MASK_VARIATION == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        // deux touches à droite de 6 et de 9, puis celles qui entourent le 0
+        val (right, around) = when {
+            secret -> return KeyboardLayout(listOf(KeyRow(digits("123")), KeyRow(digits("456")),
+                KeyRow(digits("789")), KeyRow(listOf(delete) + digits("0") + enter)))
+            kind == InputType.TYPE_CLASS_PHONE ->
+                listOf(sym("+", popup = "-(),; "), letters) to listOf(sym("*"), sym("#"))
+            kind == InputType.TYPE_CLASS_DATETIME ->
+                listOf(sym(":", popup = ". "), letters) to listOf(sym("/"), sym("-"))
+            else -> listOf(sym("-", popup = "+"), sym(",")) to listOf(letters, sym("."))
+        }
+        return KeyboardLayout(listOf(
+            KeyRow(digits("123") + delete),
+            KeyRow(digits("456") + right[0]),
+            KeyRow(digits("789") + right[1]),
+            KeyRow(listOf(around[0]) + digits("0") + around[1] + enter)
+        ))
+    }
 
     /** Exposants puis fractions courantes, par appui long sur les chiffres. */
     private val NUM_POPUPS = arrayOf("¹½⅓¼", "²⅔", "³¾", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "⁰∅")
